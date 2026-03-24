@@ -236,20 +236,40 @@ function writeSSHString(data: Buffer | string): Buffer {
   return Buffer.concat([lenBuf, buf]);
 }
 
+// 将 SSH 公钥 blob 转换为 base64 字符串用于比较
+function publicKeyBlobToBase64(blob: Buffer): string {
+  return blob.toString('base64');
+}
+
+// 从 SSH 公钥字符串提取 base64 部分
+function extractKeyBase64(sshKey: string): string | null {
+  const parts = sshKey.trim().split(" ");
+  if (parts.length < 2) return null;
+  return parts[1];
+}
+
 // 验证 SSH 签名
 function verifySSHSignature(message: string, signature: string, sshPublicKey: string): boolean {
   try {
-    console.log("[v0] verifySSHSignature - message:", JSON.stringify(message));
-    console.log("[v0] verifySSHSignature - message length:", message.length);
-    console.log("[v0] verifySSHSignature - message bytes:", Buffer.from(message).toString('hex'));
-    
     const parsed = parseSSHSignature(signature);
     if (!parsed) {
       console.log("[v0] Failed to parse signature");
       return false;
     }
-    console.log("[v0] Parsed namespace:", parsed.namespace);
-    console.log("[v0] Parsed hashAlgo:", parsed.hashAlgo);
+
+    // 首先检查签名中的公钥是否与提供的公钥匹配
+    const sigPubKeyBase64 = publicKeyBlobToBase64(parsed.publicKeyBlob);
+    const providedKeyBase64 = extractKeyBase64(sshPublicKey);
+    
+    console.log("[v0] Signature pubkey base64:", sigPubKeyBase64.substring(0, 50) + "...");
+    console.log("[v0] Provided key base64:", providedKeyBase64?.substring(0, 50) + "...");
+    
+    if (!providedKeyBase64 || sigPubKeyBase64 !== providedKeyBase64) {
+      console.log("[v0] Public key mismatch - skipping this key");
+      return false;
+    }
+    
+    console.log("[v0] Public key matched! Proceeding with verification");
 
     const pem = sshKeyToPEM(sshPublicKey);
     if (!pem) {
@@ -261,7 +281,7 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
     const hashAlgo = parsed.hashAlgo.toLowerCase();
     console.log("[v0] Using hash algo:", hashAlgo);
     const messageHash = crypto.createHash(hashAlgo).update(message).digest();
-    console.log("[v0] Message hash:", messageHash.toString('hex'));
+    console.log("[v0] Message hash:", messageHash.toString('hex').substring(0, 32) + "...");
 
     // 构建要验证的数据结构 (SSHSIG protocol section 3)
     // byte[6]   MAGIC_PREAMBLE ("SSHSIG")
@@ -276,8 +296,6 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
       writeSSHString(parsed.hashAlgo),
       writeSSHString(messageHash),
     ]);
-    
-    console.log("[v0] toSign hex:", toSign.toString('hex'));
 
     const sigBlob = parsed.blob;
     let offset = 6 + 4;
@@ -309,12 +327,8 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
     const actualSigLen = sigData.readUInt32BE(sigOffset);
     sigOffset += 4;
     const actualSig = sigData.subarray(sigOffset, sigOffset + actualSigLen);
-    
-    console.log("[v0] Actual signature length:", actualSigLen);
-    console.log("[v0] Actual signature hex:", actualSig.toString('hex'));
 
     const keyObj = crypto.createPublicKey(pem);
-    console.log("[v0] PEM key:\n", pem);
 
     if (sigType === "ssh-rsa" || sigType === "rsa-sha2-256" || sigType === "rsa-sha2-512") {
       const algo = sigType === "rsa-sha2-512" ? "sha512" : sigType === "rsa-sha2-256" ? "sha256" : "sha1";
