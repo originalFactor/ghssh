@@ -251,20 +251,34 @@ function extractKeyBase64(sshKey: string): string | null {
 // 验证 SSH 签名
 function verifySSHSignature(message: string, signature: string, sshPublicKey: string): boolean {
   try {
+    console.log("[v0] verifySSHSignature - message:", JSON.stringify(message));
+    console.log("[v0] verifySSHSignature - message length:", message.length);
+    console.log("[v0] verifySSHSignature - message bytes:", Buffer.from(message).toString('hex'));
+    
     const parsed = parseSSHSignature(signature);
     if (!parsed) {
       console.log("[v0] Failed to parse signature");
       return false;
     }
+    
+    console.log("[v0] Parsed namespace:", parsed.namespace);
+    console.log("[v0] Parsed hashAlgo:", parsed.hashAlgo);
 
     // 首先检查签名中的公钥是否与提供的公钥匹配
     const sigPubKeyBase64 = publicKeyBlobToBase64(parsed.publicKeyBlob);
     const providedKeyBase64 = extractKeyBase64(sshPublicKey);
     
-    console.log("[v0] Signature pubkey base64:", sigPubKeyBase64.substring(0, 50) + "...");
-    console.log("[v0] Provided key base64:", providedKeyBase64?.substring(0, 50) + "...");
+    console.log("[v0] Signature pubkey base64 (first 60):", sigPubKeyBase64.substring(0, 60));
+    console.log("[v0] Provided key base64 (first 60):", providedKeyBase64?.substring(0, 60));
     
-    if (!providedKeyBase64 || sigPubKeyBase64 !== providedKeyBase64) {
+    if (!providedKeyBase64) {
+      console.log("[v0] No provided key base64 - skipping");
+      return false;
+    }
+    
+    console.log("[v0] Keys match?", sigPubKeyBase64 === providedKeyBase64);
+    
+    if (sigPubKeyBase64 !== providedKeyBase64) {
       console.log("[v0] Public key mismatch - skipping this key");
       return false;
     }
@@ -409,7 +423,7 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
         error: "签名解析失败",
         errorType: "signature_invalid",
         details: "无法解析签名内容，签名格式可能已损坏",
-        suggestion: "请重新生成签名并确保完整复制",
+        suggestion: "请重新���成签名并确保完整复制",
       });
     }
 
@@ -463,7 +477,7 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
       });
     }
 
-    // 尝试用每个公钥验证签名
+    // ���试用每个公钥验证签名
     console.log("[v0] Starting verification with challenge:", challenge);
     console.log("[v0] Total keys to try:", keys.length);
     
