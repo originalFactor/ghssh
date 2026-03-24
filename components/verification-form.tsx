@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,6 +22,7 @@ import {
   Github,
   Terminal,
   Key,
+  RefreshCw,
 } from "lucide-react";
 
 interface VerifyResult {
@@ -35,9 +36,16 @@ interface VerifyResult {
     | "unknown";
   details?: string;
   suggestion?: string;
+  keyId?: number;
+  keyType?: string;
+  totalKeys?: number;
 }
 
-const SIGN_COMMAND = `echo -En "g2Re8dRHLCIgEqE8h5LLOZnHR3mK7g/Z/S/e/LNb457bHXd3\\ZGg 8CDIc01EifuU" | ssh-keygen -Y sign -n lsposed -f ~/.ssh/id_rsa`;
+interface ChallengeData {
+  challenge: string;
+  namespace: string;
+  expiresIn: number;
+}
 
 export function VerificationForm() {
   const [username, setUsername] = useState("");
@@ -45,15 +53,49 @@ export function VerificationForm() {
   const [isLoading, setIsLoading] = useState(false);
   const [result, setResult] = useState<VerifyResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [challengeData, setChallengeData] = useState<ChallengeData | null>(null);
+  const [isLoadingChallenge, setIsLoadingChallenge] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  const fetchChallenge = useCallback(async () => {
+    setIsLoadingChallenge(true);
+    try {
+      const response = await fetch("/api/challenge");
+      const data: ChallengeData = await response.json();
+      setChallengeData(data);
+      setResult(null);
+      setSignature("");
+    } catch {
+      console.error("Failed to fetch challenge");
+    } finally {
+      setIsLoadingChallenge(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setMounted(true);
+    fetchChallenge();
+  }, [fetchChallenge]);
+  
+  const showLoading = !mounted || isLoadingChallenge || !challengeData;
+
+  const getSignCommand = () => {
+    if (!challengeData) return "";
+    // 对验证码进行转义处理，确保在 shell 中安全
+    const escapedChallenge = challengeData.challenge.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return `echo -En "${escapedChallenge}" | ssh-keygen -Y sign -n ${challengeData.namespace} -f ~/.ssh/id_rsa`;
+  };
 
   const handleCopyCommand = async () => {
-    await navigator.clipboard.writeText(SIGN_COMMAND);
+    await navigator.clipboard.writeText(getSignCommand());
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!challengeData) return;
+    
     setIsLoading(true);
     setResult(null);
 
@@ -61,7 +103,11 @@ export function VerificationForm() {
       const response = await fetch("/api/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: username.trim(), signature: signature.trim() }),
+        body: JSON.stringify({ 
+          username: username.trim(), 
+          signature: signature.trim(),
+          challenge: challengeData.challenge,
+        }),
       });
 
       const data: VerifyResult = await response.json();
@@ -108,34 +154,71 @@ export function VerificationForm() {
             <div className="flex items-start gap-3">
               <Terminal className="h-5 w-5 mt-0.5 flex-shrink-0" />
               <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium mb-2">
-                  1. 在终端中执行以下命令生成签名：
-                </p>
-                <div className="relative">
-                  <pre className="text-xs bg-background p-3 rounded border overflow-x-auto">
-                    <code className="break-all whitespace-pre-wrap">{SIGN_COMMAND}</code>
-                  </pre>
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-sm font-medium">
+                    1. 在终端中执行以下命令生成签名：
+                  </p>
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="absolute top-1 right-1"
-                    onClick={handleCopyCommand}
+                    onClick={fetchChallenge}
+                    disabled={showLoading}
+                    className="h-7 px-2 text-xs"
                   >
-                    {copied ? (
-                      <CheckCircle2 className="h-4 w-4 text-green-500" />
+                    {showLoading ? (
+                      <Spinner className="h-3 w-3" />
                     ) : (
-                      <Copy className="h-4 w-4" />
+                      <>
+                        <RefreshCw className="h-3 w-3 mr-1" />
+                        刷新验证码
+                      </>
                     )}
                   </Button>
                 </div>
-                <p className="text-xs text-muted-foreground mt-2">
-                  提示：如果你使用的不是 RSA 密钥，请将{" "}
-                  <code className="bg-background px-1 rounded">~/.ssh/id_rsa</code>{" "}
-                  替换为你的私钥路径（如{" "}
-                  <code className="bg-background px-1 rounded">~/.ssh/id_ed25519</code>
-                  ）
-                </p>
+                
+                {showLoading ? (
+                  <div className="flex items-center justify-center p-4 bg-background rounded border">
+                    <Spinner className="mr-2" />
+                    <span className="text-sm text-muted-foreground">正在生成验证码...</span>
+                  </div>
+                ) : (
+                  <div className="relative">
+                    <pre className="text-xs bg-background p-3 rounded border overflow-x-auto">
+                      <code className="break-all whitespace-pre-wrap">{getSignCommand()}</code>
+                    </pre>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="absolute top-1 right-1"
+                      onClick={handleCopyCommand}
+                    >
+                      {copied ? (
+                        <CheckCircle2 className="h-4 w-4 text-green-500" />
+                      ) : (
+                        <Copy className="h-4 w-4" />
+                      )}
+                    </Button>
+                  </div>
+                )}
+                
+                {mounted && (
+                  <div className="mt-2 space-y-1">
+                    <p className="text-xs text-muted-foreground">
+                      {"提示：如果你使用的不是 RSA 密钥，请将 "}
+                      <code className="bg-background px-1 rounded">~/.ssh/id_rsa</code>
+                      {" 替换为你的私钥路径（如 "}
+                      <code className="bg-background px-1 rounded">~/.ssh/id_ed25519</code>
+                      {"）"}
+                    </p>
+                    {challengeData && (
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
+                        验证码有效期 {Math.floor(challengeData.expiresIn / 60)} 分钟，请尽快完成验证
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -172,7 +255,11 @@ export function VerificationForm() {
                 </FieldDescription>
               </Field>
 
-              <Button type="submit" disabled={isLoading} className="w-full">
+              <Button 
+                type="submit" 
+                disabled={isLoading || showLoading} 
+                className="w-full"
+              >
                 {isLoading ? (
                   <>
                     <Spinner className="mr-2" />
@@ -201,6 +288,24 @@ export function VerificationForm() {
             <div className="space-y-3">
               {result.details && (
                 <p className="whitespace-pre-wrap">{result.details}</p>
+              )}
+              {result.success && (
+                <div className="mt-2 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
+                  <div className="grid grid-cols-2 gap-2 text-sm">
+                    <div>
+                      <span className="text-muted-foreground">密钥类型：</span>
+                      <span className="font-medium ml-1">{result.keyType}</span>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">密钥 ID：</span>
+                      <span className="font-mono ml-1">{result.keyId}</span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="text-muted-foreground">该用户共有：</span>
+                      <span className="font-medium ml-1">{result.totalKeys} 个 Authentication Key</span>
+                    </div>
+                  </div>
+                </div>
               )}
               {result.suggestion && (
                 <div className="mt-3 p-3 bg-background rounded-lg border">
@@ -241,6 +346,14 @@ export function VerificationForm() {
               A: GitHub 将 SSH 密钥分为两类：Authentication Key 用于 Git
               操作认证，Signing Key 用于提交签名。此验证工具使用的是
               Authentication Key API，请确保你的公钥添加在正确的位置。
+            </p>
+          </div>
+          <div>
+            <p className="font-medium">Q: 如果我有多个 SSH 密钥怎么办？</p>
+            <p className="text-muted-foreground mt-1">
+              A: 系统会自动尝试验证你 GitHub 账户上所有的 Authentication Key。
+              你可以使用任何一个已添加到 GitHub 的密钥进行签名。
+              签名命令中的私钥路径需要与你使用的密钥对应。
             </p>
           </div>
         </CardContent>
