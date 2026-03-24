@@ -85,6 +85,33 @@ function getKeyType(sshKey: string): string {
   return typeMap[parts[0]] || parts[0];
 }
 
+// DER 编码辅助函数：正确编码任意长度
+function derLength(len: number): Buffer {
+  if (len < 0x80) {
+    return Buffer.from([len]);
+  } else if (len < 0x100) {
+    return Buffer.from([0x81, len]);
+  } else if (len < 0x10000) {
+    const b = Buffer.alloc(3);
+    b[0] = 0x82;
+    b.writeUInt16BE(len, 1);
+    return b;
+  } else {
+    throw new Error('DER length too large');
+  }
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derInteger(data: Buffer): Buffer {
+  // 若最高位为 1，需要在前面补 0x00 防止被解释为负数
+  const needsPadding = (data[0] & 0x80) !== 0;
+  const content = needsPadding ? Buffer.concat([Buffer.from([0x00]), data]) : data;
+  return derTag(0x02, content);
+}
+
 // 将 SSH 公钥转换为 PEM 格式
 function sshKeyToPEM(sshKey: string): string | null {
   try {
@@ -111,54 +138,23 @@ function sshKeyToPEM(sshKey: string): string | null {
       const e = readString();
       const n = readString();
 
-      const buildInteger = (data: Buffer) => {
-        const needsPadding = data[0] & 0x80;
-        const len = data.length + (needsPadding ? 1 : 0);
-        const result = Buffer.alloc(2 + (len > 127 ? 2 : 1) + len);
-        let offset = 0;
-        result[offset++] = 0x02;
-        if (len > 127) {
-          result[offset++] = 0x81;
-          result[offset++] = len;
-        } else {
-          result[offset++] = len;
-        }
-        if (needsPadding) result[offset++] = 0x00;
-        data.copy(result, offset);
-        return result.subarray(0, offset + data.length);
-      };
+      // RSA 公钥 PKCS#1 结构: SEQUENCE { INTEGER n, INTEGER e }
+      const pkcs1Seq = derTag(0x30, Buffer.concat([derInteger(n), derInteger(e)]));
 
-      const eInt = buildInteger(e);
-      const nInt = buildInteger(n);
+      // BIT STRING: 0x00 + pkcs1Seq
+      const bitStringContent = Buffer.concat([Buffer.from([0x00]), pkcs1Seq]);
+      const bitString = derTag(0x03, bitStringContent);
 
-      const seqContent = Buffer.concat([nInt, eInt]);
-      const seqLen = seqContent.length;
-      const seq = Buffer.alloc(2 + (seqLen > 127 ? 2 : 1) + seqLen);
-      let seqOffset = 0;
-      seq[seqOffset++] = 0x30;
-      if (seqLen > 127) {
-        seq[seqOffset++] = 0x81;
-        seq[seqOffset++] = seqLen;
-      } else {
-        seq[seqOffset++] = seqLen;
-      }
-      seqContent.copy(seq, seqOffset);
-
+      // RSA OID: 1.2.840.113549.1.1.1 + NULL
       const rsaOid = Buffer.from([
         0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
         0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
       ]);
 
-      const bitString = Buffer.concat([Buffer.from([0x03, seq.length + 1, 0x00]), seq.subarray(0, seqOffset + seqLen)]);
+      // SubjectPublicKeyInfo SEQUENCE { AlgorithmIdentifier, BIT STRING }
+      const spki = derTag(0x30, Buffer.concat([rsaOid, bitString]));
 
-      const pubKeySeqContent = Buffer.concat([rsaOid, bitString]);
-      const pubKeySeq = Buffer.alloc(4 + pubKeySeqContent.length);
-      pubKeySeq[0] = 0x30;
-      pubKeySeq[1] = 0x82;
-      pubKeySeq.writeUInt16BE(pubKeySeqContent.length, 2);
-      pubKeySeqContent.copy(pubKeySeq, 4);
-
-      const base64 = pubKeySeq.subarray(0, 4 + pubKeySeqContent.length).toString("base64");
+      const base64 = spki.toString("base64");
       const lines = base64.match(/.{1,64}/g) || [];
       return `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----`;
     } else if (keyType === "ssh-ed25519") {
@@ -174,12 +170,14 @@ function sshKeyToPEM(sshKey: string): string | null {
       readString();
       const pubKey = readString();
 
-      const ed25519Oid = Buffer.from([0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
-      const bitString = Buffer.from([0x03, pubKey.length + 1, 0x00, ...pubKey]);
+      // Ed25519 AlgorithmIdentifier OID: 1.3.101.112
+      const ed25519AlgId = Buffer.from([0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
+      // BIT STRING: 0x00 + pubKey
+      const ed25519BitString = derTag(0x03, Buffer.concat([Buffer.from([0x00]), pubKey]));
+      // SubjectPublicKeyInfo
+      const ed25519Spki = derTag(0x30, Buffer.concat([ed25519AlgId, ed25519BitString]));
 
-      const der = Buffer.concat([Buffer.from([0x30, ed25519Oid.length + bitString.length]), ed25519Oid, bitString]);
-
-      const base64 = der.toString("base64");
+      const base64 = ed25519Spki.toString("base64");
       const lines = base64.match(/.{1,64}/g) || [];
       return `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----`;
     } else if (keyType.startsWith("ecdsa-sha2-")) {
@@ -209,15 +207,16 @@ function sshKeyToPEM(sshKey: string): string | null {
         return null;
       }
 
+      // EC OID: 1.2.840.10045.2.1
       const ecOid = Buffer.from([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+      // AlgorithmIdentifier SEQUENCE { ecOid, curveOid }
+      const algSeq = derTag(0x30, Buffer.concat([ecOid, curveOid]));
+      // BIT STRING: 0x00 + pubPoint (uncompressed EC point)
+      const ecBitString = derTag(0x03, Buffer.concat([Buffer.from([0x00]), pubPoint]));
+      // SubjectPublicKeyInfo
+      const ecSpki = derTag(0x30, Buffer.concat([algSeq, ecBitString]));
 
-      const algSeq = Buffer.concat([Buffer.from([0x30, ecOid.length + curveOid.length]), ecOid, curveOid]);
-
-      const bitString = Buffer.from([0x03, pubPoint.length + 1, 0x00, ...pubPoint]);
-
-      const der = Buffer.concat([Buffer.from([0x30, algSeq.length + bitString.length]), algSeq, bitString]);
-
-      const base64 = der.toString("base64");
+      const base64 = ecSpki.toString("base64");
       const lines = base64.match(/.{1,64}/g) || [];
       return `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----`;
     }
