@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -39,6 +40,8 @@ interface VerifyResult {
   keyId?: number;
   keyType?: string;
   totalKeys?: number;
+  callbackDelivered?: boolean;
+  redirectUrl?: string;
 }
 
 interface ChallengeData {
@@ -48,6 +51,7 @@ interface ChallengeData {
 }
 
 export function VerificationForm() {
+  const searchParams = useSearchParams();
   const [username, setUsername] = useState("");
   const [signature, setSignature] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -56,6 +60,11 @@ export function VerificationForm() {
   const [challengeData, setChallengeData] = useState<ChallengeData | null>(null);
   const [isLoadingChallenge, setIsLoadingChallenge] = useState(false);
   const [mounted, setMounted] = useState(false);
+
+  const externalChallengeCode = (searchParams.get("challengecode") || "").trim();
+  const callbackUrl = (searchParams.get("callback") || "").trim();
+  const redirectUrl = (searchParams.get("redirect") || "").trim();
+  const isExternalFlow = Boolean(externalChallengeCode);
 
   const fetchChallenge = useCallback(async () => {
     setIsLoadingChallenge(true);
@@ -107,11 +116,18 @@ export function VerificationForm() {
           username: username.trim(), 
           signature: signature.trim(),
           challenge: challengeData.challenge,
+          externalChallengeCode: externalChallengeCode || undefined,
+          callbackUrl: callbackUrl || undefined,
+          redirectUrl: redirectUrl || undefined,
         }),
       });
 
       const data: VerifyResult = await response.json();
       setResult(data);
+
+      if (data.success && data.redirectUrl) {
+        window.location.assign(data.redirectUrl);
+      }
     } catch {
       setResult({
         success: false,
@@ -150,6 +166,12 @@ export function VerificationForm() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {isExternalFlow && (
+            <div className="mb-4 rounded-md border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-300">
+              当前为外部系统验证流程。验证成功后系统会先回调外部地址，再自动重定向并附带 challengecode。
+            </div>
+          )}
+
           <div className="mb-6 p-4 bg-muted rounded-lg">
             <div className="flex items-start gap-3">
               <Terminal className="h-5 w-5 mt-0.5 flex-shrink-0" />

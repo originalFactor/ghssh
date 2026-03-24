@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
+import dns from "dns/promises";
+import net from "net";
+import { signExternalChallengeCode } from "@/lib/signing-keys";
 
 const NAMESPACE = "lsposed";
 
@@ -17,6 +20,162 @@ interface VerifyResult {
   keyId?: number;
   keyType?: string;
   totalKeys?: number;
+  callbackDelivered?: boolean;
+  redirectUrl?: string;
+}
+
+interface VerifyRequestBody {
+  username?: string;
+  signature?: string;
+  challenge?: string;
+  externalChallengeCode?: string;
+  callbackUrl?: string;
+  redirectUrl?: string;
+}
+
+function parseHttpUrl(url?: string): URL | null {
+  if (!url) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isPrivateIpAddress(ip: string): boolean {
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const parts = ip.split(".").map((item) => Number(item));
+    const [a, b] = parts;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 0) return true;
+    return false;
+  }
+
+  if (version === 6) {
+    const normalized = ip.toLowerCase();
+    return (
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      normalized.startsWith("fe80:") ||
+      normalized === "::"
+    );
+  }
+
+  return false;
+}
+
+function isAllowedByHostAllowList(hostname: string): boolean {
+  const raw = process.env.EXTERNAL_CALLBACK_ALLOWED_HOSTS?.trim();
+  if (!raw) {
+    return true;
+  }
+
+  const allowedHosts = raw
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+
+  const host = hostname.toLowerCase();
+  return allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+}
+
+function extractHostnameFromHeaderValue(value: string): string {
+  const first = value.split(",")[0]?.trim() ?? "";
+  if (!first) {
+    return "";
+  }
+
+  if (first.startsWith("[")) {
+    const closeIndex = first.indexOf("]");
+    if (closeIndex > 0) {
+      return first.slice(1, closeIndex).toLowerCase();
+    }
+  }
+
+  const lastColonIndex = first.lastIndexOf(":");
+  const hasSingleColon = first.indexOf(":") === lastColonIndex;
+  if (lastColonIndex > 0 && hasSingleColon) {
+    return first.slice(0, lastColonIndex).toLowerCase();
+  }
+
+  return first.toLowerCase();
+}
+
+function isLocalOrPrivateHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (!host) {
+    return false;
+  }
+
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return true;
+  }
+
+  if (net.isIP(host)) {
+    return isPrivateIpAddress(host);
+  }
+
+  return false;
+}
+
+function shouldSkipExternalCallbackValidation(request: NextRequest): boolean {
+  const xForwardedHost = request.headers.get("x-forwarded-host");
+  if (xForwardedHost && isLocalOrPrivateHost(extractHostnameFromHeaderValue(xForwardedHost))) {
+    return true;
+  }
+
+  const host = request.headers.get("host");
+  if (host && isLocalOrPrivateHost(extractHostnameFromHeaderValue(host))) {
+    return true;
+  }
+
+  return isLocalOrPrivateHost(request.nextUrl.hostname);
+}
+
+async function isSafeExternalCallbackUrl(url: URL): Promise<boolean> {
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return false;
+  }
+
+  if (!isAllowedByHostAllowList(host)) {
+    return false;
+  }
+
+  if (net.isIP(host)) {
+    return !isPrivateIpAddress(host);
+  }
+
+  try {
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    if (records.length === 0) {
+      return false;
+    }
+
+    return records.every((record) => !isPrivateIpAddress(record.address));
+  } catch {
+    return false;
+  }
+}
+
+function appendChallengeCode(redirectUrl: string, challengeCode: string): string {
+  const parsed = new URL(redirectUrl);
+  parsed.searchParams.set("challengecode", challengeCode);
+  return parsed.toString();
 }
 
 // 解析 SSH 签名
@@ -393,8 +552,15 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
 
 export async function POST(request: NextRequest): Promise<NextResponse<VerifyResult>> {
   try {
-    const body = await request.json();
-    const { username, signature, challenge } = body;
+    const body: VerifyRequestBody = await request.json();
+    const {
+      username,
+      signature,
+      challenge,
+      externalChallengeCode,
+      callbackUrl,
+      redirectUrl,
+    } = body;
 
     if (!username || !signature || !challenge) {
       return NextResponse.json({
@@ -403,6 +569,33 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
         errorType: "unknown",
         details: "请提供 GitHub 用户名、签名和验证码",
       });
+    }
+
+    const callbackEndpoint = parseHttpUrl(callbackUrl);
+    const redirectEndpoint = parseHttpUrl(redirectUrl);
+
+    if (externalChallengeCode) {
+      if (!callbackEndpoint || !redirectEndpoint) {
+        return NextResponse.json({
+          success: false,
+          error: "外部回调参数不完整",
+          errorType: "unknown",
+          details: "外部模式下必须提供合法的 callbackUrl 与 redirectUrl（http/https）",
+        });
+      }
+
+      const skipCallbackValidation = shouldSkipExternalCallbackValidation(request);
+      if (!skipCallbackValidation) {
+        const safeCallback = await isSafeExternalCallbackUrl(callbackEndpoint);
+        if (!safeCallback) {
+          return NextResponse.json({
+            success: false,
+            error: "回调地址不安全",
+            errorType: "unknown",
+            details: "callbackUrl 不在允许范围内，或解析到了本地/内网地址",
+          });
+        }
+      }
     }
 
     if (!signature.includes("-----BEGIN SSH SIGNATURE-----") || !signature.includes("-----END SSH SIGNATURE-----")) {
@@ -485,6 +678,60 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
       const isValid = verifySSHSignature(challenge, signature, key.key);
       console.log("[v0] Key", key.id, "verification result:", isValid);
       if (isValid) {
+        if (externalChallengeCode && callbackEndpoint && redirectEndpoint) {
+          const signed = await signExternalChallengeCode(externalChallengeCode, username);
+
+          const callbackPayload = {
+            challengeCode: externalChallengeCode,
+            verified: true,
+            verifier: {
+              username,
+              keyId: key.id,
+              keyType: getKeyType(key.key),
+              totalKeys: keys.length,
+            },
+            signed,
+          };
+
+          let callbackResponse: Response;
+          try {
+            callbackResponse = await fetch(callbackEndpoint.toString(), {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(callbackPayload),
+              signal: AbortSignal.timeout(8000),
+            });
+          } catch {
+            return NextResponse.json({
+              success: false,
+              error: "回调通知失败",
+              errorType: "unknown",
+              details: "回调请求超时或网络异常",
+            });
+          }
+
+          if (!callbackResponse.ok) {
+            return NextResponse.json({
+              success: false,
+              error: "回调通知失败",
+              errorType: "unknown",
+              details: `回调地址返回非成功状态：${callbackResponse.status}`,
+            });
+          }
+
+          return NextResponse.json({
+            success: true,
+            details: "验证成功，已完成外部系统回调",
+            keyId: key.id,
+            keyType: getKeyType(key.key),
+            totalKeys: keys.length,
+            callbackDelivered: true,
+            redirectUrl: appendChallengeCode(redirectEndpoint.toString(), externalChallengeCode),
+          });
+        }
+
         return NextResponse.json({
           success: true,
           details: `验证成功！`,

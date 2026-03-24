@@ -1,4 +1,6 @@
 import { VerificationForm } from "@/components/verification-form";
+import Link from "next/link";
+import { Suspense } from "react";
 
 export default function Home() {
   return (
@@ -10,8 +12,20 @@ export default function Home() {
             使用您的 SSH 私钥签名特定内容，并通过 GitHub 公钥验证您的身份。
             这是一种安全的身份验证方式，无需暴露您的私钥。
           </p>
+          <p className="mt-3">
+            <Link href="/integration" className="text-sm underline underline-offset-4">
+              查看外部系统回调集成说明与公钥
+            </Link>
+          </p>
+          <p className="mt-2">
+            <Link href="/external-sim" className="text-sm underline underline-offset-4">
+              打开内置外部系统（测试体验）
+            </Link>
+          </p>
         </header>
-        <VerificationForm />
+        <Suspense fallback={null}>
+          <VerificationForm />
+        </Suspense>
       </div>
     </main>
   );
