@@ -228,6 +228,14 @@ function sshKeyToPEM(sshKey: string): string | null {
   }
 }
 
+// 辅助函数：写入 SSH 字符串格式 (uint32 length + data)
+function writeSSHString(data: Buffer | string): Buffer {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(buf.length, 0);
+  return Buffer.concat([lenBuf, buf]);
+}
+
 // 验证 SSH 签名
 function verifySSHSignature(message: string, signature: string, sshPublicKey: string): boolean {
   try {
@@ -249,25 +257,27 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
       return false;
     }
 
-    const hashAlgo = parsed.hashAlgo.toLowerCase().replace("sha", "sha");
+    // 计算消息哈希
+    const hashAlgo = parsed.hashAlgo.toLowerCase();
     console.log("[v0] Using hash algo:", hashAlgo);
-    const messageHash = crypto.createHash(hashAlgo.replace("sha", "sha")).update(message).digest();
+    const messageHash = crypto.createHash(hashAlgo).update(message).digest();
     console.log("[v0] Message hash:", messageHash.toString('hex'));
 
-    const namespace = Buffer.from(NAMESPACE);
-    const reserved = Buffer.alloc(0);
-
+    // 构建要验证的数据结构 (SSHSIG protocol section 3)
+    // byte[6]   MAGIC_PREAMBLE ("SSHSIG")
+    // string    namespace
+    // string    reserved
+    // string    hash_algorithm
+    // string    H(message)
     const toSign = Buffer.concat([
       Buffer.from("SSHSIG"),
-      Buffer.from([0, 0, 0, namespace.length]),
-      namespace,
-      Buffer.from([0, 0, 0, reserved.length]),
-      reserved,
-      Buffer.from([0, 0, 0, parsed.hashAlgo.length]),
-      Buffer.from(parsed.hashAlgo),
-      Buffer.from([0, 0, 0, messageHash.length]),
-      messageHash,
+      writeSSHString(NAMESPACE),
+      writeSSHString(""),  // reserved - empty string
+      writeSSHString(parsed.hashAlgo),
+      writeSSHString(messageHash),
     ]);
+    
+    console.log("[v0] toSign hex:", toSign.toString('hex'));
 
     const sigBlob = parsed.blob;
     let offset = 6 + 4;
@@ -293,12 +303,18 @@ function verifySSHSignature(message: string, signature: string, sshPublicKey: st
     sigOffset += 4;
     const sigType = sigData.toString("utf8", sigOffset, sigOffset + sigTypeLen);
     sigOffset += sigTypeLen;
+    
+    console.log("[v0] Signature type from blob:", sigType);
 
     const actualSigLen = sigData.readUInt32BE(sigOffset);
     sigOffset += 4;
     const actualSig = sigData.subarray(sigOffset, sigOffset + actualSigLen);
+    
+    console.log("[v0] Actual signature length:", actualSigLen);
+    console.log("[v0] Actual signature hex:", actualSig.toString('hex'));
 
     const keyObj = crypto.createPublicKey(pem);
+    console.log("[v0] PEM key:\n", pem);
 
     if (sigType === "ssh-rsa" || sigType === "rsa-sha2-256" || sigType === "rsa-sha2-512") {
       const algo = sigType === "rsa-sha2-512" ? "sha512" : sigType === "rsa-sha2-256" ? "sha256" : "sha1";
@@ -459,7 +475,7 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
       errorType: "signature_content_mismatch",
       details: `已尝试该用户的全部 ${keys.length} 个公钥，均无法验证签名`,
       suggestion: `可能的原因：
-1. 签名内容被修改（常见于 Windows 终端管道处理问题）
+1. 签名内容被修改（��见于 Windows 终端管道处理问题）
    - Windows PowerShell 会对特殊字符进行转义处理
    - 建议在 Git Bash、WSL 或 Linux/macOS 终端中执行命令
    
