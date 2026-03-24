@@ -231,14 +231,28 @@ function sshKeyToPEM(sshKey: string): string | null {
 // 验证 SSH 签名
 function verifySSHSignature(message: string, signature: string, sshPublicKey: string): boolean {
   try {
+    console.log("[v0] verifySSHSignature - message:", JSON.stringify(message));
+    console.log("[v0] verifySSHSignature - message length:", message.length);
+    console.log("[v0] verifySSHSignature - message bytes:", Buffer.from(message).toString('hex'));
+    
     const parsed = parseSSHSignature(signature);
-    if (!parsed) return false;
+    if (!parsed) {
+      console.log("[v0] Failed to parse signature");
+      return false;
+    }
+    console.log("[v0] Parsed namespace:", parsed.namespace);
+    console.log("[v0] Parsed hashAlgo:", parsed.hashAlgo);
 
     const pem = sshKeyToPEM(sshPublicKey);
-    if (!pem) return false;
+    if (!pem) {
+      console.log("[v0] Failed to convert SSH key to PEM");
+      return false;
+    }
 
     const hashAlgo = parsed.hashAlgo.toLowerCase().replace("sha", "sha");
+    console.log("[v0] Using hash algo:", hashAlgo);
     const messageHash = crypto.createHash(hashAlgo.replace("sha", "sha")).update(message).digest();
+    console.log("[v0] Message hash:", messageHash.toString('hex'));
 
     const namespace = Buffer.from(NAMESPACE);
     const reserved = Buffer.alloc(0);
@@ -420,8 +434,13 @@ export async function POST(request: NextRequest): Promise<NextResponse<VerifyRes
     }
 
     // 尝试用每个公钥验证签名
+    console.log("[v0] Starting verification with challenge:", challenge);
+    console.log("[v0] Total keys to try:", keys.length);
+    
     for (const key of keys) {
+      console.log("[v0] Trying key:", key.id, "type:", getKeyType(key.key));
       const isValid = verifySSHSignature(challenge, signature, key.key);
+      console.log("[v0] Key", key.id, "verification result:", isValid);
       if (isValid) {
         return NextResponse.json({
           success: true,
