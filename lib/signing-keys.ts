@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-import { list, put } from "@vercel/blob";
+import { get, put } from "@vercel/blob";
 import crypto from "crypto";
 
 dotenv.config({ path: ".env.local" });
@@ -21,23 +21,22 @@ interface SignedChallenge {
 }
 
 async function readBlobText(pathname: string): Promise<string | null> {
-  try {
-    const { blobs } = await list({ prefix: pathname, limit: 100 });
-    const blob = blobs.find((item) => item.pathname === pathname);
+  const result = await get(pathname, { access: "private" });
 
-    if (!blob) {
-      return null;
-    }
-
-    const response = await fetch(blob.downloadUrl ?? blob.url, { cache: "no-store" });
-    if (!response.ok) {
-      return null;
-    }
-
-    return response.text();
-  } catch {
+  if (!result) {
     return null;
   }
+
+  if (result.statusCode !== 200 || !result.stream) {
+    throw new Error(`读取 Blob 失败: ${pathname}, status=${result.statusCode}`);
+  }
+
+  const content = await new Response(result.stream).text();
+  if (!content) {
+    return null;
+  }
+
+  return content;
 }
 
 async function writeBlobText(pathname: string, content: string) {
@@ -49,33 +48,72 @@ async function writeBlobText(pathname: string, content: string) {
   });
 }
 
-async function getOrCreateBlobSigningKeyPair(): Promise<SigningKeyPair> {
-  const [existingPrivateKey, existingPublicKey] = await Promise.all([
-    readBlobText(PRIVATE_KEY_BLOB_PATH),
-    readBlobText(PUBLIC_KEY_BLOB_PATH),
-  ]);
-
-  if (existingPrivateKey && existingPublicKey) {
-    return {
-      privateKeyPem: existingPrivateKey,
-      publicKeyPem: existingPublicKey,
-    };
-  }
-
+function generateSigningKeyPair(): SigningKeyPair {
   const generated = crypto.generateKeyPairSync("ed25519", {
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
 
-  await Promise.all([
-    writeBlobText(PRIVATE_KEY_BLOB_PATH, generated.privateKey),
-    writeBlobText(PUBLIC_KEY_BLOB_PATH, generated.publicKey),
-  ]);
-
   return {
     privateKeyPem: generated.privateKey,
     publicKeyPem: generated.publicKey,
   };
+}
+
+function isValidEd25519KeyPair(privateKeyPem: string, publicKeyPem: string): boolean {
+  try {
+    const privateKey = crypto.createPrivateKey(privateKeyPem);
+    const publicKey = crypto.createPublicKey(publicKeyPem);
+
+    const testPayload = Buffer.from("signing-key-self-check", "utf8");
+    const signature = crypto.sign(null, testPayload, privateKey);
+
+    return crypto.verify(null, testPayload, publicKey, signature);
+  } catch {
+    return false;
+  }
+}
+
+async function regenerateBlobSigningKeyPair(): Promise<SigningKeyPair> {
+  const generated = generateSigningKeyPair();
+
+  await Promise.all([
+    writeBlobText(PRIVATE_KEY_BLOB_PATH, generated.privateKeyPem),
+    writeBlobText(PUBLIC_KEY_BLOB_PATH, generated.publicKeyPem),
+  ]);
+
+  return generated;
+}
+
+async function getOrCreateBlobSigningKeyPair(): Promise<SigningKeyPair> {
+  let existingPrivateKey: string | null = null;
+  let existingPublicKey: string | null = null;
+
+  try {
+    [existingPrivateKey, existingPublicKey] = await Promise.all([
+      readBlobText(PRIVATE_KEY_BLOB_PATH),
+      readBlobText(PUBLIC_KEY_BLOB_PATH),
+    ]);
+  } catch {
+    return regenerateBlobSigningKeyPair();
+  }
+
+  if (existingPrivateKey && existingPublicKey) {
+    if (isValidEd25519KeyPair(existingPrivateKey, existingPublicKey)) {
+      return {
+        privateKeyPem: existingPrivateKey,
+        publicKeyPem: existingPublicKey,
+      };
+    }
+
+    return regenerateBlobSigningKeyPair();
+  }
+
+  if (existingPrivateKey || existingPublicKey) {
+    return regenerateBlobSigningKeyPair();
+  }
+
+  return regenerateBlobSigningKeyPair();
 }
 
 export async function getOrCreateSigningKeyPair(): Promise<SigningKeyPair> {
@@ -105,4 +143,3 @@ export async function signExternalChallengeCode(challengeCode: string, username:
     publicKeyPem,
   };
 }
-
